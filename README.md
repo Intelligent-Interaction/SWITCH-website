@@ -4,6 +4,8 @@ Public-facing site for the SWITCH benchmark and its contribution community. The 
 
 **Live website:** https://switch-tci-world.poisedbead8.chatgpt.site
 
+**Source repository:** https://github.com/Intelligent-Interaction/SWITCH-website
+
 ## Source
 
 - `site/` contains the bilingual page, visual system and browser interactions.
