@@ -1,17 +1,30 @@
 const HF='https://huggingface.co/datasets/BAAI-Agents/SWITCH/resolve/main/';
 const SOURCES=[['generation','data2generate_query/queries.json','data2generate_query/'],['mcq','mcq_hf_1500/data.jsonl','mcq_hf_1500/'],['openqa','openqa_hf_500/data.jsonl','openqa_hf_500/']];
-const SCENES=[['elevator',/elevator|lift|floor button|电梯/i],['kitchen',/kitchen|microwave|oven|stove|cook|rice cooker|厨房|微波|烤箱/i],['lighting',/light|lamp|switch|hotel|bedside|照明|灯光|酒店/i],['bathroom',/bath|toilet|shower|faucet|sink|sanitary|浴室|淋浴/i],['beverage',/water|coffee|drink|dispenser|kettle|饮水|咖啡/i],['cleaning',/washing|laundry|vacuum|clean|洗衣|清洁/i],['office',/printer|office|copier|打印|办公/i],['building',/door|gate|access|air con|thermostat|门禁|空调/i]];
+const SCENES=[['elevator',/elevator|lift|floor button|电梯/i],['kitchen',/kitchen|microwave|oven|stove|cook|rice cooker|厨房|微波|烤箱/i],['bathroom',/bath|toilet|shower|faucet|sink|sanitary|浴室|淋浴/i],['beverage',/water|coffee|drink|dispenser|kettle|饮水|咖啡/i],['cleaning',/washing|laundry|vacuum|clean|洗衣|清洁/i],['office',/printer|office|copier|打印|办公/i],['building',/door|gate|access|air con|thermostat|门禁|空调/i],['lighting',/light|lamp|switch|bedside|照明|灯光/i]];
 let caseCache,caseCacheAt=0;
 const json=(v,status=200)=>Response.json(v,{status,headers:{'cache-control':'no-store'}});
 const clean=(v,max=5000)=>String(v??'').trim().slice(0,max);
 const isAdmin=(req,env)=>!!env.ADMIN_USER_ID&&req.headers.get('oai-authenticated-user-id')===env.ADMIN_USER_ID;
-function sceneOf(row){const hay=[row.device_family,row.source_file,row.goal_text,row.question,row.prompt,row.next_action,row.query_video_path].filter(Boolean).join(' ');return SCENES.find(([,re])=>re.test(hay))?.[0]||'other'}
-function videoOf(row,kind){return kind==='generation'?row.review_video_path:row.query_video_path}
+function sceneOf(row){
+  const family=clean(row.device_family,50).toLowerCase();
+  const direct={light:'lighting',drink:'beverage',kitchen:'kitchen',building:'building',cleaning:'cleaning',office:'office',sanitaryware:'bathroom',bathroom:'bathroom',elevator:'elevator'}[family];
+  if(direct)return direct;
+  const primary=[row.goal_text,clean(row.question).split(/\n[A-D]\.\s/)[0],row.next_action].filter(Boolean).join(' ');
+  const match=SCENES.find(([,re])=>re.test(primary));if(match)return match[0];
+  const options=(row.choices||[]).map(c=>c.text||'').join(' ');
+  return SCENES.find(([,re])=>re.test(options))?.[0]||'other';
+}
+function videoOf(row,kind){
+  if(kind==='generation')return row.review_video_path?{path:row.review_video_path,role:'generation'}:null;
+  if(row.query_video_path)return{path:row.query_video_path,role:'query'};
+  const option=(row.choices||[]).flatMap(c=>c.media||[]).find(x=>x.type==='video')||(row.media||[]).find(x=>x.type==='video');
+  return option?.path?{path:option.path,role:'option'}:null;
+}
 async function getCases(){
   if(caseCache&&Date.now()-caseCacheAt<900000)return caseCache;
-  const outcomes=await Promise.allSettled(SOURCES.map(async([kind,file,root])=>{const res=await fetch(HF+file);if(!res.ok)throw Error(String(res.status));const raw=await res.text();const parsed=file.endsWith('.jsonl')?raw.split(/\r?\n/).filter(Boolean).map(JSON.parse):JSON.parse(raw);const rows=Array.isArray(parsed)?parsed:(parsed.queries||parsed.data||[]);return rows.map(row=>{const video=videoOf(row,kind);if(!video)return null;const poster=kind==='generation'?row.anchor_frame_path:row.query_img_path;return{id:clean(row.id||row.record_id||row.sample_id,100),scene:sceneOf(row),title:clean(row.goal_text||row.question||row.next_action||'Real-world interaction',180),detail:clean(row.next_action||row.question||'',260),kind,video:`/media/${kind}/${video.split('/').map(encodeURIComponent).join('/')}`,poster:poster?`/media/${kind}/${poster.split('/').map(encodeURIComponent).join('/')}`:null,source:`https://huggingface.co/datasets/BAAI-Agents/SWITCH/tree/main/${root}`}}).filter(Boolean)}));
+  const outcomes=await Promise.allSettled(SOURCES.map(async([kind,file,root])=>{const res=await fetch(HF+file);if(!res.ok)throw Error(String(res.status));const raw=await res.text();const parsed=file.endsWith('.jsonl')?raw.split(/\r?\n/).filter(Boolean).map(JSON.parse):JSON.parse(raw);const rows=Array.isArray(parsed)?parsed:(parsed.queries||parsed.data||[]);return rows.map(row=>{const video=videoOf(row,kind);if(!video)return null;const poster=kind==='generation'?row.anchor_frame_path:row.query_img_path;const title=clean(row.goal_text||row.question||row.next_action||'Real-world interaction').split(/\n[A-D]\.\s/)[0];return{id:clean(row.id||row.record_id||row.sample_id,100),scene:sceneOf(row),title:clean(title,180),detail:clean(row.next_action||title,260),kind,clipRole:video.role,video:`/media/${kind}/${video.path.split('/').map(encodeURIComponent).join('/')}`,poster:poster?`/media/${kind}/${poster.split('/').map(encodeURIComponent).join('/')}`:null,source:`https://huggingface.co/datasets/BAAI-Agents/SWITCH/tree/main/${root}`}}).filter(Boolean)}));
   const all=outcomes.flatMap(x=>x.status==='fulfilled'?x.value:[]);if(!all.length)throw Error('Dataset unavailable');
-  const selected=[];for(const[scene]of SCENES){const group=all.filter(x=>x.scene===scene);selected.push(...[...group.filter(x=>x.kind==='generation'),...group.filter(x=>x.kind!=='generation')].slice(0,scene==='kitchen'||scene==='lighting'?3:2))}selected.push(...all.filter(x=>x.scene==='other').slice(0,3));
+  const selected=[];for(const[scene]of SCENES){const group=all.filter(x=>x.scene===scene).sort((a,b)=>{const rank=x=>x.kind==='generation'?0:x.clipRole==='query'?1:2;return rank(a)-rank(b)});selected.push(...group.slice(0,scene==='kitchen'||scene==='lighting'?3:2))}selected.push(...all.filter(x=>x.scene==='other').slice(0,3));
   caseCache={cases:selected,totalVideoExamples:all.length,source:'BAAI-Agents/SWITCH'};caseCacheAt=Date.now();return caseCache;
 }
 async function serveMedia(req,path){const m=path.match(/^\/media\/(generation|mcq|openqa)\/(.+)$/);if(!m)return new Response('Not found',{status:404});const root=SOURCES.find(x=>x[0]===m[1])[2];const parts=m[2].split('/').map(decodeURIComponent);if(parts.some(x=>!x||x==='.'||x==='..'||x.includes('\\')))return new Response('Invalid path',{status:400});const headers=new Headers();if(req.headers.has('range'))headers.set('range',req.headers.get('range'));const up=await fetch(HF+root+parts.map(encodeURIComponent).join('/'),{headers});const out=new Headers();for(const key of ['content-type','content-length','content-range','accept-ranges','etag'])if(up.headers.has(key))out.set(key,up.headers.get(key));out.set('cache-control','public, max-age=86400');return new Response(up.body,{status:up.status,headers:out})}
